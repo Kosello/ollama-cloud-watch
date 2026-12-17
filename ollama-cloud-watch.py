@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sqlite3
@@ -119,7 +120,12 @@ def _git(cmd: list[str], timeout: int = 15) -> str:
 
 
 def _check_for_update(force: bool = False) -> dict:
-    """Compare local HEAD with origin/main. Cached for UPDATE_CHECK_TTL."""
+    """Report whether origin/main has commits the local checkout lacks.
+
+    Only *behind* counts as an update: a local commit that is merely ahead of
+    (or diverged from) origin must not offer a pull, because ``--ff-only``
+    cannot apply it and the button would be a dead end.
+    """
     now = time.time()
     if not force and _update_state["result"] and (now - _update_state["ts"]) < UPDATE_CHECK_TTL:
         return _update_state["result"]
@@ -130,7 +136,9 @@ def _check_for_update(force: bool = False) -> dict:
         remote = _git(["rev-parse", "origin/main"])
         result["local"] = local[:7]
         result["remote"] = remote[:7]
-        result["update_available"] = local != remote
+        # Commits in origin/main that HEAD does not contain.
+        behind = int(_git(["rev-list", "--count", f"HEAD..{remote}"]) or 0)
+        result["update_available"] = behind > 0
     except Exception as e:
         result["ok"] = False
         result["error"] = str(e)
@@ -219,7 +227,6 @@ def _load_cookie(cookie_path: Path) -> str:
 
 # ── fetch + parse ───────────────────────────────────────────────────────────
 
-API_USAGE_URL = "https://ollama.com/api/usage"
 API_KEY_FILE = DEFAULT_API_KEY_FILE
 HERMES_API_KEY_FILE = Path.home() / ".hermes" / "ollama_api_key.txt"
 API_KEY_SOURCE = os.environ.get("OLLAMA_API_KEY_SOURCE", "file")
@@ -240,13 +247,332 @@ def _api_key() -> str | None:
 
 
 def _fetch_usage_api(api_key: str) -> dict:
-    """Fetch usage from the official API (no cookie needed)."""
-    req = urllib.request.Request(
-        API_USAGE_URL,
-        headers={"Authorization": api_key, "User-Agent": "ollama-cloud-watch/1.0"},
-    )
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    """One read-only sample. Never forward the bearer token across redirects."""
+    def get(path):
+        req = urllib.request.Request('https://ollama.com/api/' + path,
+                                     headers={'Accept': 'application/json'})
+        req.add_unredirected_header('Authorization', 'Bearer ' + api_key.strip())
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return json.load(resp)
+
+    balance = get('balance')
+    included = balance.get('included')
+    if not isinstance(included, dict) or not all(k in included for k in ('session', 'weekly')):
+        # Monthly credit plans have no 5h/weekly windows. Do not invent them.
+        raise ValueError('Not a session/weekly plan')
+    return {'included': included, 'hourly': get('usage?range=24h&group_by=model'),
+            'daily': get('usage?range=7d&group_by=model')}
+
+
+def _instant(value):
+    if not isinstance(value, str):
+        raise ValueError('Missing timestamp')
+    dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if dt.tzinfo is None:
+        raise ValueError('Naive timestamp')
+    return dt.astimezone(timezone.utc)
+
+
+def _count(n):
+    if type(n) is not int or n < 0:
+        raise ValueError('Invalid counter')
+    return n
+
+
+def _window(series, start, reset, hourly):
+    """Slice [start, as_of) only at real bucket edges, never prorate requests."""
+    step = timedelta(hours=1) if hourly else timedelta(days=1)
+    if (not isinstance(series, dict) or series.get('scope') != 'self'
+            or series.get('group_by') != 'model'
+            or series.get('range') != ('24h' if hourly else '7d')
+            or series.get('granularity') != ('hour' if hourly else 'day')
+            or not isinstance(series.get('buckets'), list)):
+        raise ValueError('Unknown series')
+    cursor, end = _instant(series.get('from')), _instant(series.get('until'))
+    if not cursor <= start <= end < reset or (start - cursor) % step:
+        raise ValueError('Unaligned boundary or reset during sample')
+    rows = {}
+    count = rolling = 0
+    for bucket in series['buckets']:
+        if not isinstance(bucket, dict) or _instant(bucket.get('from')) != cursor:
+            raise ValueError('Missing, duplicate or reordered bucket')
+        stop = _instant(bucket.get('until'))
+        if stop != min(cursor + step, end) or stop <= cursor:
+            raise ValueError('Inconsistent time series')
+        include = cursor >= start
+        cursor = stop
+        groups = bucket.get('groups')
+        if not isinstance(groups, list):
+            raise ValueError('Missing groups')
+        seen = set()
+        size = 0
+        for g in groups + ([bucket['remainder']] if 'remainder' in bucket else []):
+            if not isinstance(g, dict):
+                raise ValueError('Invalid group')
+            other = g is bucket.get('remainder')
+            name = 'Other (unattributed)' if other else g.get('model')
+            if (not isinstance(name, str) or not name.strip() or name in seen
+                    or (not other and (name == 'Other (unattributed)' or re.search(r'[<>&\x00-\x1f]', name)))):
+                raise ValueError('Invalid or duplicate model')
+            seen.add(name)
+            n = _count(g.get('request_count'))
+            size += n
+            if not include or not n:
+                continue
+            kind = 'remainder' if other else 'web' if name in ('web_search','web_fetch') else 'model'
+            row = rows.setdefault(name, dict(model=name, kind=kind, requests=0,
+                                             reported_tokens=[0, 0, 0], ollama_usage_usd=0.0))
+            row['requests'] += n
+            # Cloud input INCLUDES cache; Hermes canonical input does not.
+            fields = ('input_tokens', 'cached_input_tokens', 'output_tokens')
+            if all(k in g for k in fields):
+                prompt, cached, output = (_count(g[k]) for k in fields)
+                tokens = [_count(prompt - cached), cached, output]
+                if row['reported_tokens'] is not None:
+                    row['reported_tokens'] = [a+b for a,b in zip(row['reported_tokens'], tokens)]
+            else:
+                row['reported_tokens'] = None
+            usd = g.get('usage_usd')
+            if usd is None:
+                row['ollama_usage_usd'] = None
+            elif type(usd) not in (int,float) or not math.isfinite(usd) or usd < 0:
+                raise ValueError('Invalid usage value')
+            elif row['ollama_usage_usd'] is not None:
+                row['ollama_usage_usd'] += usd
+        if size != _count(bucket.get('request_count')):
+            raise ValueError('Grouped requests do not reconcile')
+        rolling += size
+        if include:
+            count += size
+    if cursor != end or not series['buckets'] or rolling != _count(series['totals'].get('request_count')):
+        raise ValueError('Incomplete series')
+    for row in rows.values():
+        row['share_pct'] = round(100 * row['requests'] / count, 2)
+    return sorted(rows.values(), key=lambda r:-r['requests']), end
+
+
+def _observations(start, end):
+    """Use exactly one source per model. Never sum overlapping hook/DB samples."""
+    state = STATE_DB
+    queries = [
+        ('Hermes events', state.with_name('ollama-usage-events.sqlite3'),
+         """SELECT model, COUNT(*), SUM(uncached), SUM(cached), SUM(output)
+            FROM events WHERE ts >= ? AND ts < ? GROUP BY model"""),
+        ('Hermes aggregates', state,
+         """SELECT model, SUM(api_call_count), SUM(input_tokens + cache_write_tokens),
+                   SUM(cache_read_tokens), SUM(output_tokens)
+            FROM session_model_usage WHERE billing_provider='ollama-cloud'
+              AND first_seen >= ? AND last_seen < ? AND last_seen >= first_seen
+              AND api_call_count > 0 AND input_tokens >= 0 AND cache_read_tokens >= 0
+              AND output_tokens >= 0 AND cache_write_tokens >= 0
+              AND input_tokens + cache_read_tokens + output_tokens > 0 GROUP BY model""")]
+    result = {}
+    for basis, path, sql in queries:
+        try:
+            if not path.is_file():
+                continue
+            db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=.25)
+            try:
+                for name, calls, uncached, cached, output in db.execute(sql, (start, end)):
+                    if any(type(n) is not int or n < 0 for n in (calls, uncached, cached, output)):
+                        continue
+                    if calls > result.get(name, (0,))[0]:
+                        result[name] = (calls, [uncached, cached, output], basis)
+            finally:
+                db.close()
+        except (OSError, sqlite3.Error):
+            continue  # older schema / locked DB: keep the gap visible
+    return result
+
+
+def _reference_price(name, prices, manual, source):
+    # Never strip variants from measured counters. Only rates may be shared.
+    base = name.split(':', 1)[0]
+    if name in manual or base in manual:
+        price, label = manual.get(name, manual.get(base)), 'manual'
+    elif base in _DEEPSEEK_OFFICIAL_PEAK:
+        if base == 'deepseek-v4-flash' and ':' not in name:
+            base = 'deepseek-flash'
+        price, label = _deepseek_official_price(base), 'DeepSeek spot'
+    else:
+        price, label = _lookup_price(prices, name), source
+        if not price:
+            price, label = _lookup_price(_BUILTIN_PRICES, name), 'builtin'
+    if not price or len(price) != 3:
+        return None
+    a, b, c = price
+    if any(type(v) not in (int,float) or not math.isfinite(v) or v < 0
+           for v in (a, b, a if c is None else c)):
+        return None
+    return a, b, c, label
+
+
+def _price_observed(row, period, tokens, n, reference):
+    uncached, cached, output = tokens
+    prompt = uncached + cached
+    row.update(total_in_tokens=prompt, total_prompt_tokens=prompt, total_out_tokens=output,
+               total_uncached_input_tokens=uncached, total_cache_read_tokens=cached,
+               avg_in_tokens=round(prompt/n), avg_cache_tokens=round(cached/n),
+               avg_out_tokens=round(output/n), avg_uncached_input_tokens=round(uncached/n),
+               cache_hit_pct=round(100*cached/prompt, 2) if prompt else None)
+    if not reference or not prompt+output:
+        return None
+    p_in, p_out, p_hit, label = reference
+    hit = p_in if p_hit is None else p_hit
+    # Price the sums, not rounded per-request averages. Round only in the UI.
+    cost = math.fsum((uncached*p_in, cached*hit, output*p_out))/1e6
+    row.update(api_input_per_1m=p_in, api_output_per_1m=p_out, api_cache_per_1m=hit,
+               api_cache_price_published=p_hit is not None, api_cost_per_req=cost/n,
+               api_effective_per_1m=cost*1e6/(prompt+output), rate_source=label,
+               api_input_cost=uncached*p_in/1e6, api_cache_cost=cached*hit/1e6,
+               api_output_cost=output*p_out/1e6)
+    row['api_'+period+'_cost'] = cost
+    row['low_usd'] = row['high_usd'] = cost
+    if label == 'DeepSeek spot':
+        # A session aggregate has no individual timestamps. Price two explicit
+        # scenarios instead of pretending the refresh time was the time of use.
+        base = row['model'].split(':', 1)[0]
+        if row['model'] == 'deepseek-v4-flash':
+            base = 'deepseek-flash'
+        for field, rates in [('low_usd', _DEEPSEEK_OFFICIAL_OFFPEAK), ('high_usd', _DEEPSEEK_OFFICIAL_PEAK)]:
+            read, write, out = rates[base]
+            row[field] = math.fsum((uncached*write, cached*read, output*out))/1e6
+    return cost
+
+
+def _meter_costs(data):
+    prices, source = _resolve_api_prices()
+    overrides = _load_manual_price_overrides()['prices']
+    monthly = PLAN_MONTHLY_USD.get((data.get('plan') or 'Pro').lower(), 20.0)
+    fee = monthly / WEEKS_PER_MONTH
+    data.update(subscription_monthly_cost=monthly, subscription_weekly_equivalent=fee,
+                quota_weighted_plan_value=fee * data['weekly_used_pct']/100,
+                price_source=source, token_source='observations only',
+                api_assumption='Current reference rates on observed tokens; not an invoice')
+    for period in ('session','weekly'):
+        rows = data[period+'_models']
+        local = _observations(_instant(data[period+'_start_iso']).timestamp(),
+                              _instant(data[period+'_until_iso']).timestamp())
+        total = sum(r['requests'] for r in rows)
+        web = sum(r['requests'] for r in rows if r['kind']=='web')
+        other = sum(r['requests'] for r in rows if r['kind']=='remainder')
+        observed = priced = conflicts = token_total = 0
+        costs, gaps = [], []
+        for r in rows:
+            name = r['model']
+            r.update(observed_requests=0, plan_effective_per_1m=None, plan_pct_of_api=None,
+                     api_break_even_cache_pct=None, token_basis='not observed')
+            if r['kind'] != 'model':
+                continue
+            if r['reported_tokens'] is not None:
+                n, tokens, basis = r['requests'], r['reported_tokens'], 'Ollama API'
+            else:
+                n, tokens, basis = local.get(name, (0, None, 'not observed'))
+            if n > r['requests']:
+                conflicts += 1
+                r['token_basis'] = 'count mismatch'
+                gaps.append(name)
+                continue
+            if not n or not tokens or not sum(tokens):
+                gaps.append(name)
+                continue
+            r.update(observed_requests=n, token_basis=basis)
+            token_total += sum(tokens)
+            observed += n
+            reference = _reference_price(name, prices, overrides, source)
+            cost = _price_observed(r, period, tokens, n, reference)
+            if cost is not None:
+                priced += n
+                costs.append(cost)
+            if cost is None or n != r['requests']:
+                gaps.append(name)
+        known = math.fsum(costs) if costs else None
+        complete = known if priced == total else None
+        for row in rows:
+            value = row.get('api_'+period+'_cost')
+            if value is not None and known:
+                row['priced_cost_share_pct'] = 100 * value / known
+        model_calls = total - web - other
+        data[period+'_meter'] = dict(requests=total, model_requests=model_calls, web_requests=web,
+            other_requests=other, observed_requests=observed, priced_requests=priced,
+            observed_tokens=token_total if observed else None, missing_requests=model_calls-observed,
+            conflicts=conflicts, known_usd=known, complete=complete is not None,
+            low_usd=math.fsum(r.get('low_usd',0) for r in rows) if costs else None,
+            high_usd=math.fsum(r.get('high_usd',0) for r in rows) if costs else None)
+        coverage = 100*priced/total if total else None
+        if period == 'session':
+            data.update(api_session_known_total=known, api_session_total=complete,
+                        api_session_coverage_pct=coverage, api_session_unpriced=gaps)
+        else:
+            data.update(total_weekly_requests=total, api_known_window_total=known,
+                        api_window_total=complete, api_weekly_total=complete,
+                        api_price_coverage_pct=coverage, api_unpriced_models=gaps,
+                        effective_subscription_cost_per_req=fee/total if total else None,
+                        api_vs_plan_ratio=complete/fee if fee and complete is not None else None)
+
+
+def _attach_bars(data, page):
+    """Never interpret the model request histogram as quota weights."""
+    try:
+        page_rows = page['weekly_models']
+        by_name = {r['model']: r for r in page_rows}
+        if (_instant(page['weekly_reset_iso']) != _instant(data['weekly_reset_iso'])
+                or len(page_rows) != len(by_name) or len(by_name) != len(data['weekly_models'])
+                or abs(page['weekly_used_pct'] - data['weekly_used_pct']) > 0.11):
+            return
+        weights = {}
+        for row in data['weekly_models']:
+            bar = by_name[row['model']]
+            if (row['kind'] == 'remainder' or row['requests'] != bar['requests']
+                    or not 0 <= bar['share_pct'] <= 100):
+                return
+            weights[row['model']] = bar['share_pct']
+        if not 99 <= sum(weights.values()) <= 101:
+            return
+    except (ValueError, KeyError, TypeError):
+        return
+    for row in data['weekly_models']:
+        row['bar_share_pct'] = weights[row['model']]
+    data['has_usage_bars'] = True
+    amount = data['quota_weighted_plan_value']
+    for row in data['weekly_models']:
+        if row.get('observed_requests') != row['requests'] or row.get('bar_share_pct') is None:
+            continue
+        weight = row['bar_share_pct']/sum(r['bar_share_pct'] for r in data['weekly_models'])
+        prompt, output = row['total_prompt_tokens'], row['total_out_tokens']
+        allocation = amount*weight
+        row['plan_effective_per_1m'] = allocation*1e6/(prompt+output)
+        if row.get('api_weekly_cost'):
+            row['plan_pct_of_api'] = 100*allocation/row['api_weekly_cost']
+            p, c, o = (row[k] for k in ('api_input_per_1m','api_cache_per_1m','api_output_per_1m'))
+            if prompt and p > c:
+                row['api_break_even_cache_pct'] = max(0,100*(prompt*p + output*o - allocation*1e6)/(prompt*(p-c)))
+
+
+def _cloud_usage(payload, plan):
+    data = dict(plan=plan, source='api', meter_version=2, share_basis='requests',
+                reset_estimated=False, reset_unavailable=False)
+    for period, series, span in [('session','hourly',timedelta(hours=5)),
+                                  ('weekly','daily',timedelta(days=7))]:
+        block = payload['included'].get(period)
+        remaining = block.get('remaining_percent') if isinstance(block,dict) else None
+        if not isinstance(remaining, (int, float)) or isinstance(remaining, bool) or not 0 <= remaining <= 100:
+            raise ValueError('Invalid remaining quota')
+        iso = block.get('resets_at')
+        reset = _instant(iso)
+        start = reset - span
+        rows, end = _window(payload.get(series), start, reset, period == 'session')
+        data[period+'_models'] = rows
+        data[period+'_start_iso'] = start.isoformat()
+        data[period+'_until_iso'] = end.isoformat()
+        data[period+'_reset_iso'] = iso
+        data[period+'_reset'] = _relative_reset(iso)
+        data[period+'_used_pct'] = round(100 - remaining, 8)
+    if abs(_instant(data['session_until_iso']) - _instant(data['weekly_until_iso'])) > timedelta(minutes=1):
+        raise ValueError('Inconsistent sample times')
+    data['models'] = data['session_models']
+    _meter_costs(data)
+    return data
 
 
 def _configured_plan() -> str:
@@ -265,41 +591,9 @@ def _configured_plan() -> str:
 
 def _api_to_usage(api_data: dict) -> dict:
     """Normalize official API data and apply the shared enrichment."""
-    limits = api_data.get("limits", {})
-    session = limits.get("session", {})
-    weekly = limits.get("weekly", {})
-
-    def _models(block: dict) -> list:
-        models = [
-            {"model": m.get("name", "?"),
-             "requests": m.get("request_count", 0), "share_pct": None}
-            for m in block.get("models", [])
-        ]
-        total = sum(m["requests"] for m in models)
-        if total:
-            for model in models:
-                model["share_pct"] = round(model["requests"] / total * 100.0, 1)
-        return models
-
-    session_usage = float(session.get("usage", 0) or 0)
-    weekly_usage = float(weekly.get("usage", 0) or 0)
-    data = {
-        "plan": _configured_plan(),
-        "session_used_pct": round(session_usage * 100.0, 1),
-        "weekly_used_pct": round(weekly_usage * 100.0, 1),
-        "session_reset": None,
-        "weekly_reset": None,
-        "session_reset_iso": None,
-        "weekly_reset_iso": None,
-        "session_models": _models(session),
-        "weekly_models": _models(weekly),
-        "source": "api",
-        "share_basis": "requests",
-        "reset_estimated": False,
-        "reset_unavailable": True,
-    }
-    _enrich_with_costs(data)
-    return data
+    if isinstance(api_data, dict) and 'included' in api_data:
+        return _cloud_usage(api_data, _configured_plan())
+    raise ValueError("Missing balance")
 
 
 def _fetch_settings(cookie: str) -> str:
@@ -376,7 +670,7 @@ def _load_manual_price_overrides() -> dict:
 
 
 def _fetch_openrouter_prices() -> dict:
-    """Fetch official API list prices from OpenRouter's public model list.
+    """Fetch API reference prices from OpenRouter's public model list.
 
     Returns {model_id: (input_per_1M, output_per_1M, cache_read_per_1M)}.
     Raises on network/parse failure so callers fall through the chain.
@@ -443,12 +737,19 @@ def _resolve_api_prices() -> tuple[dict, str]:
 
 
 _BUILTIN_PRICES = {
+    # USD per 1M tokens: input, output, cached input.
+    "deepseek-v4.1-flash": (0.15, 0.60, 0.003),
+    "deepseek-v4.1-flash:cloud": (0.15, 0.60, 0.003),
+    "deepseek-flash": (0.15, 0.60, 0.003),
+    "glm-5.3": (1.40, 4.40, 0.26),
+    "glm-5.3-flash": (0.15, 0.50, 0.03),
     "glm-5.2": (0.07, 0.22, 0.013),
     "glm-5.2:cloud": (0.07, 0.22, 0.013),
     "glm-5": (1.40, 4.40, 0.26),
     "deepseek-v4-flash:0731": (0.09, 0.18, 0.018),
     "deepseek-v4-flash": (0.14, 0.28, 0.028),
     "deepseek-v4-pro": (0.435, 0.87, 0.003625),
+    "kimi-k3": (3.00, 15.00, 0.30),
     "minimax-m3": (0.30, 1.20, 0.06),
     "gemma4:31b": (0.10, 0.34, 0.10),
     "kimi-k2.7-code": (0.70, 3.50, 0.15),
@@ -461,25 +762,35 @@ _BUILTIN_PRICES = {
 
 
 # ── Official DeepSeek-V4 API pricing (effective 2026-08-16 16:00 UTC) ──────
-# Peak hours: 01:00–04:00 and 06:00–10:00 UTC; all other hours are off-peak.
+# Peak hours: 01:00–04:00 and 06:00–10:00 UTC, Monday–Friday; all other hours
+# (including all weekend) are off-peak.
 # USD per 1M tokens: input (cache hit), input (cache miss), output.
 _DEEPSEEK_OFFICIAL_PEAK = {
+    "deepseek-v4.1-flash": (0.006, 0.30, 1.20),
+    "deepseek-flash": (0.006, 0.30, 1.20),
     "deepseek-v4-flash": (0.014, 0.44, 1.32),
     "deepseek-v4-pro": (0.044, 1.32, 3.96),
 }
 _DEEPSEEK_OFFICIAL_OFFPEAK = {
+    "deepseek-v4.1-flash": (0.003, 0.15, 0.60),
+    "deepseek-flash": (0.003, 0.15, 0.60),
     "deepseek-v4-flash": (0.007, 0.22, 0.66),
     "deepseek-v4-pro": (0.022, 0.66, 1.98),
 }
-# Peak windows: (start_hour, end_hour) inclusive-exclusive, UTC.
+# Peak windows: (start_hour, end_hour) inclusive-exclusive, UTC, Monday–Friday.
 _DEEPSEEK_PEAK_WINDOWS = ((1, 4), (6, 10))
 _DEEPSEEK_PRICING_EFFECTIVE_TS = 1786896000  # 2026-08-16 16:00 UTC
 
 
 def _is_deepseek_peak_now() -> bool:
-    """True if the current UTC time falls in a DeepSeek peak window."""
-    hour = datetime.now(timezone.utc).hour
-    return any(start <= hour < end for start, end in _DEEPSEEK_PEAK_WINDOWS)
+    """True if the current UTC time falls in a DeepSeek peak window.
+
+    Peak runs Monday–Friday only — weekends are off-peak all day.
+    """
+    now = datetime.now(timezone.utc)
+    if now.weekday() >= 5:
+        return False
+    return any(start <= now.hour < end for start, end in _DEEPSEEK_PEAK_WINDOWS)
 
 
 def _deepseek_official_price(model: str) -> tuple | None:
@@ -725,6 +1036,9 @@ def _enrich_with_costs(data: dict) -> None:
 
     for seg in weekly_segs:
         reqs = max(int(seg.get("requests") or 0), 0)
+        if seg.get("kind", "model") != "model":
+            unpriced_models.append(seg["model"])
+            continue
         in_t, out_t, cache_t, token_basis = _token_profile(seg["model"])
         prompt_t = in_t + cache_t
         token_bases.add(token_basis)
@@ -870,7 +1184,7 @@ def _enrich_with_costs(data: dict) -> None:
     # Per-model Ollama effective $/1M. Cookie data includes each model's share
     # of the weekly usage bar. API-only mode lacks those quota weights and must
     # not fabricate per-model Ollama prices.
-    is_cookie = data.get("source") == "cookie"
+    is_cookie = (data.get("source") == "cookie" or data.get("has_usage_bars"))
     positive_share_total = sum(
         max(float(seg.get("share_pct") or 0), 0.0) for seg in weekly_segs
     )
@@ -976,6 +1290,9 @@ def _enrich_with_costs(data: dict) -> None:
     session_unpriced = []
     for seg in session_segs:
         reqs = max(int(seg.get("requests") or 0), 0)
+        if seg.get("kind", "model") != "model":
+            session_unpriced.append(seg["model"])
+            continue
         in_t, out_t, cache_t, _ = _token_profile(seg["model"])
         prompt_t = in_t + cache_t
         seg["avg_uncached_input_tokens"] = round(in_t)
@@ -1226,25 +1543,23 @@ def _cache_rate_for(model: str, hits: dict) -> float | None:
 
 
 def _fetch_usage(cookie_path: Path) -> dict:
-    # Primary: authenticated settings page (real per-model usage-bar shares).
+    page = None
     try:
-        cookie = _load_cookie(cookie_path)
-        html = _fetch_settings(cookie)
-        data = _parse_usage(html)
-        if data.get("session_used_pct") is None or data.get("weekly_used_pct") is None:
-            raise ValueError("settings page did not contain usage limits")
-        data["ok"] = True
-        data["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        return data
-    except Exception as e:
-        print(f"⚠️  Cookie scrape failed ({e}), trying official API fallback…", file=sys.stderr)
-
-    # Fallback: official API (request counts, but no model quota weights).
-    api_key = _api_key()
-    if not api_key:
-        raise RuntimeError("cookie scrape failed and no Ollama API key is configured")
-    api_data = _fetch_usage_api(api_key)
-    data = _api_to_usage(api_data)
+        page = _parse_usage(_fetch_settings(_load_cookie(cookie_path)))
+        if any(not isinstance(page.get(k), (int,float)) or not 0 <= page[k] <= 100
+               for k in ('session_used_pct','weekly_used_pct')):
+            page = None
+    except Exception:
+        page = None
+    key = _api_key()
+    if key:
+        data = _api_to_usage(_fetch_usage_api(key))
+        if page:
+            _attach_bars(data, page)
+    elif page:
+        data = page
+    else:
+        raise RuntimeError('No valid settings page or Ollama API key')
     data["ok"] = True
     data["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return data
@@ -1259,23 +1574,98 @@ def _week_key(_reset_iso: str | None = None) -> str:
     return monday.date().isoformat()
 
 
+def _counters(data):
+    return {period: dict(reset=data[period+'_reset_iso'], until=data[period+'_until_iso'],
+                         used=data[period+'_used_pct'],
+                         counts={r['model']: [r['requests'], r['kind']] for r in data[period+'_models']})
+            for period in ('session', 'weekly')}
+
+
+def _single_model_delta(before, after):
+    """Evidence, not billing: usage can lag and the quota gauges are rounded."""
+    if not before:
+        return None
+    candidate = None
+    changes = {}
+    for period in ('session', 'weekly'):
+        a, b = before[period], after[period]
+        elapsed = (_instant(b['until']) - _instant(a['until'])).total_seconds()
+        if a['reset'] != b['reset'] or not 0 < elapsed <= 180 or a['used'] > b['used']:
+            return None
+        old, new = a['counts'], b['counts']
+        if not old.keys() <= new.keys():
+            return None
+        changed = []
+        for name, (calls, kind) in new.items():
+            diff = calls - old.get(name, [0])[0]
+            if diff < 0 or kind == 'remainder' or (diff and kind != 'model'):
+                return None
+            if diff:
+                changed.append((name, diff))
+        if len(changed) != 1 or (candidate and changed[0] != candidate):
+            return None
+        candidate = changed[0]
+        changes[period+'_pp'] = round(b['used'] - a['used'], 8)
+    if candidate is None:
+        return None
+    return dict(model=candidate[0], requests=candidate[1], **changes)
+
+
+def _track_samples(data, previous, record):
+    current = _counters(data)
+    prior = previous.get('counters')
+    samples = previous.get('quota_samples', {}) if prior and prior['weekly']['reset']==current['weekly']['reset'] else {}
+    delta = _single_model_delta(prior, current)
+    if delta:
+        model = delta.pop('model')
+        group = samples.setdefault(model, dict(requests=0, intervals=0, weekly_pp=0., session_pp=0.))
+        group['intervals'] += 1
+        for key, value in delta.items():
+            group[key] = round(group[key]+value, 8)
+    record.update(counters=current, quota_samples=samples)
+    data['quota_samples'] = samples
+
+
+def _write_snapshot(path, lines):
+    # Same-directory replacement: readers see the old or the complete new log.
+    import tempfile
+    with tempfile.NamedTemporaryFile('w', dir=path.parent, encoding='utf-8', delete=False) as out:
+        try:
+            out.write('\n'.join(lines)+'\n')
+            out.flush()
+            os.fsync(out.fileno())
+            out.close()
+            os.replace(out.name, path)
+        finally:
+            if not out.closed:
+                out.close()
+            Path(out.name).unlink(missing_ok=True)
+
+
 def _record_history(data: dict, history_file: Path) -> None:
     if not data.get("ok") or data.get("weekly_used_pct") is None:
         return
-    week = _week_key(data.get("weekly_reset_iso"))
+    week = (data.get('weekly_start_iso') or '')[:10] or _week_key(data.get("weekly_reset_iso"))
     if not week:
         return
     try:
         history_file.parent.mkdir(parents=True, exist_ok=True)
+        previous = {}
         kept = []
         if history_file.exists():
             for line in history_file.read_text().splitlines():
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
+                    kept.append(line)
                     continue
                 if rec.get("week") != week:
                     kept.append(line)
+                else:
+                    previous = rec
+        if previous.get('weekly_meter'):
+            if not data.get('weekly_meter') or _instant(previous['weekly_until_iso']) > _instant(data['weekly_until_iso']):
+                return
         record = {
             "week": week,
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1295,8 +1685,13 @@ def _record_history(data: dict, history_file: Path) -> None:
                 for m in (data.get("weekly_models") or [])
             ],
         }
-        kept.append(json.dumps(record))
-        history_file.write_text("\n".join(kept) + "\n")
+        record['share_basis'] = data.get('share_basis')
+        if data.get('weekly_meter'):
+            _track_samples(data, previous, record)
+            record.update(weekly_meter=data['weekly_meter'], models=data['weekly_models'],
+                          weekly_start_iso=data['weekly_start_iso'], weekly_until_iso=data['weekly_until_iso'])
+        kept.append(json.dumps(record, allow_nan=False))
+        _write_snapshot(history_file, kept)
     except OSError as e:
         print(f"⚠️  Could not write history: {e}", file=sys.stderr)
 
@@ -1485,6 +1880,33 @@ def session_file_exists() -> bool:
 
 # ── output ──────────────────────────────────────────────────────────────────
 
+def _coverage_lines(data):
+    for scope in ('session','weekly'):
+        m = data.get(scope+'_meter')
+        if m:
+            yield (f"{scope.title()}: {m['observed_requests']}/{m['model_requests']} model calls metered · "
+                   f"{m['web_requests']} web · {m['other_requests']} unattributed · {m['priced_requests']} priced")
+    if data.get('weekly_meter'):
+        for r in data['weekly_models']:
+            if r['kind'] == 'model':
+                share = r.get('priced_cost_share_pct')
+                label = f"{share:.1f}% of priced cost" if share is not None else 'not priced'
+                yield (f"{r['model']}: {r['observed_requests']}/{r['requests']} · {label} · "
+                       f"{r['token_basis']} · {r.get('rate_source', '—')}")
+        for name, sample in data.get('quota_samples', {}).items():
+            yield f"{name}: {sample['weekly_pp']} weekly pp over {sample['requests']} isolated calls (rounded; may lag)"
+        m = data['weekly_meter']
+        if m['low_usd'] != m['high_usd']:
+            yield f"Weekly subtotal with DeepSeek off-peak vs peak: ${m['low_usd']:.4f} – ${m['high_usd']:.4f}"
+        yield 'Current rates on recorded tokens, not a bill. Missing calls are not estimated.'
+    else:
+        yield 'Settings page only: token counts and costs use historical estimates.'
+
+
+def _cost_label(data, period):
+    return period.title() + (' subtotal' if not data.get(period+'_meter', {}).get('complete', True) else '')
+
+
 def print_usage(data: dict, as_json: bool = False) -> None:
     if as_json:
         print(json.dumps(data, indent=2, default=str))
@@ -1504,8 +1926,11 @@ def print_usage(data: dict, as_json: bool = False) -> None:
         session_reset_text = f"{reset_label} {data.get('session_reset') or '?'}"
         weekly_reset_text = f"{reset_label} {data.get('weekly_reset') or '?'}"
     print(f"📊 Ollama Cloud — {plan} plan")
-    print(f"   Session:  {s:.1f}% used · {session_reset_text}" if s is not None else "   Session:  n/a")
-    print(f"   Weekly:   {w:.1f}% used · {weekly_reset_text}" if w is not None else "   Weekly:   n/a")
+    print(f"   Session:  {s:.2f}% used · {session_reset_text}" if s is not None else "   Session:  n/a")
+    print(f"   Weekly:   {w:.2f}% used · {weekly_reset_text}" if w is not None else "   Weekly:   n/a")
+
+    for line in _coverage_lines(data):
+        print('   '+line)
 
     # ── API equivalent cost summary ──
     session_api = data.get("api_session_total") if data.get("api_session_total") is not None else data.get("api_session_known_total")
@@ -1513,7 +1938,7 @@ def print_usage(data: dict, as_json: bool = False) -> None:
     if session_api is not None or weekly_api is not None:
         print()
         if session_api is not None:
-            print(f"   💰 Session: ${session_api:.4f} API")
+            print(f"   💰 {_cost_label(data,'session')}: ${session_api:.4f} API")
             for m in (data.get("session_models") or []):
                 sc = m.get("api_session_cost")
                 if sc is not None:
@@ -1524,7 +1949,7 @@ def print_usage(data: dict, as_json: bool = False) -> None:
                         line += f"  (with cache {rc:.0f}%: ${scc:.4f})" if rc is not None else f"  (with cache: ${scc:.4f})"
                     print(line)
         if weekly_api is not None:
-            print(f"   💰 Weekly:  ${weekly_api:.4f} API")
+            print(f"   💰 {_cost_label(data,'weekly')}:  ${weekly_api:.4f} API")
             for m in (data.get("weekly_models") or []):
                 wc = m.get("api_weekly_cost")
                 if wc is not None:
@@ -1586,7 +2011,7 @@ def print_usage(data: dict, as_json: bool = False) -> None:
         priced = [m for m in wm if m.get("api_effective_per_1m") is not None]
         print()
         print("   Plan vs API — per-model effective $/1M token comparison")
-        print(f"     Source: {'settings-page usage bars' if data.get('source') == 'cookie' else 'API fallback (Ollama price unavailable)'}")
+        print(f"     Source: {'settings-page usage bars' if (data.get('source') == 'cookie' or data.get('has_usage_bars')) else 'No matched usage bars (Ollama price unavailable)'}")
         if priced:
             print()
             for m in priced:
@@ -1666,7 +2091,7 @@ def print_usage(data: dict, as_json: bool = False) -> None:
         print("     Break-even = cache hit rate at which the API would have been cheaper over the recorded period.")
 
     # ── API usage percentage: compact Ollama/API ratio ──
-    if data.get('source') == 'cookie':
+    if (data.get('source') == 'cookie' or data.get('has_usage_bars')):
         pct_models = [m for m in wm if m.get('plan_pct_of_api') is not None]
         if pct_models:
             print()
@@ -1684,13 +2109,13 @@ def print_usage(data: dict, as_json: bool = False) -> None:
     if price_models:
         print()
         print("   Price comparison — effective $/1M tokens")
-        source_note = 'settings-page usage bars' if data.get('source') == 'cookie' else 'API fallback — per-model Ollama price unavailable'
+        source_note = 'settings-page usage bars' if (data.get('source') == 'cookie' or data.get('has_usage_bars')) else 'No matched usage bars — per-model Ollama price unavailable'
         print(f"     Source: {source_note}")
         print()
         for m in price_models:
             ollama_p = f"${m['plan_effective_per_1m']:.4f}" if m.get('plan_effective_per_1m') is not None else 'n/a'
             print(f"     {m['model']:<25} Ollama {ollama_p}/1M  ·  API ${m['api_effective_per_1m']:.4f}/1M")
-        print(f"     Ollama: subscription allocated by usage-bar share. API: pay-per-token estimate.")
+        print(f"     Ollama: allocation only when usage bars match. API: pay-per-token estimate.")
 
 
 # ── HTML dashboard ──────────────────────────────────────────────────────────
@@ -1747,6 +2172,35 @@ def _lifetime_from_history(weeks: list) -> dict:
     }
 
 
+def _saved_costs(weeks):
+    """Metered snapshots use their own prices. Don't reprice them using today's averages."""
+    totals = {}
+    complete = True
+    priced = requests = 0
+    for w in weeks:
+        meter = w.get('weekly_meter') or {}
+        complete = complete and bool(meter.get('complete'))
+        for row in w.get('models') or []:
+            requests += row.get('requests') or 0
+            if not meter or row.get('api_weekly_cost') is None:
+                continue
+            name = row['model']
+            target = totals.setdefault(name, dict(model=name, requests=0, api_lifetime_cost=0.,
+                total_estimated_tokens=0, api_break_even_cache_pct=None, api_real_cache_pct=None))
+            target['requests'] += row['observed_requests']
+            target['api_lifetime_cost'] += row['api_weekly_cost']
+            target['total_estimated_tokens'] += row['total_prompt_tokens'] + row['total_out_tokens']
+            priced += row['observed_requests']
+    for r in totals.values():
+        r['api_effective_per_1m'] = 1e6*r['api_lifetime_cost']/r['total_estimated_tokens']
+    known = math.fsum(r['api_lifetime_cost'] for r in totals.values()) if totals else None
+    return dict(ok=True, weeks_count=len(weeks), total_requests=requests, priced_requests=priced,
+                subscription_total_equivalent=sum(w.get('subscription_weekly_equivalent') or 0 for w in weeks),
+                api_lifetime_known_total=known, api_lifetime_total=known if complete else None,
+                api_lifetime_total_cached=None, models=list(totals.values()),
+                price_source='saved weekly snapshots', token_source='recorded only; legacy estimates excluded')
+
+
 def _lifetime_break_even(weeks: list) -> dict:
     """Aggregate cache break-even + plan/API economics across all saved weeks.
 
@@ -1757,6 +2211,8 @@ def _lifetime_break_even(weeks: list) -> dict:
     """
     if not weeks:
         return {"ok": True, "weeks_count": 0, "models": []}
+    if any(w.get('weekly_meter') for w in weeks):
+        return _saved_costs(weeks)
     model_agg: dict[str, dict] = {}
     total_plan_equivalent = 0.0
     for record in weeks:
@@ -1979,7 +2435,7 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
 
     # ── subscription vs API headline ──
     savings_html = ""
-    if api_comparison_total is not None:
+    if api_comparison_total is not None and (not data.get("meter_version") or api_comparison_complete):
         difference = api_comparison_total - weekly_equiv
         if api_comparison_complete and difference >= 0:
             headline = f"Plan equivalent is <b>${difference:.2f}</b> below API estimate"
@@ -2008,11 +2464,14 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
     limits_html = collapsible(
         "Limits",
         f"<div class='limit-row'><span>Session <span class='dim'>· {session_reset_label}</span></span>"
-        f"<span class='num' style='color:{_pct_color(s)}'>{s:.1f}% used</span></div>"
+        f"<span class='num' style='color:{_pct_color(s)}'>{s:.2f}% used</span></div>"
         f"<div class='limit-row'><span>Weekly <span class='dim'>· {weekly_reset_label}</span></span>"
-        f"<span class='num' style='color:{_pct_color(w)}'>{w:.1f}% used</span></div>",
+        f"<span class='num' style='color:{_pct_color(w)}'>{w:.2f}% used</span></div>",
         open_=True,
     )
+
+    from html import escape
+    limits_html += collapsible('Measurement coverage', '<br>'.join(escape(line) for line in _coverage_lines(data)), open_=True)
 
     # ── session / weekly per model ──
     share_heading = "Usage-bar share" if data.get("share_basis") == "ollama_usage_bar" else "Request share"
@@ -2035,7 +2494,7 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
         )
         cache_html = collapsible(
             "Cache hit % per model",
-            cache_rows + "<div class='cost'>Historical Hermes averages, not current-window Ollama telemetry. Missing cache prices use the normal input rate.</div>",
+            cache_rows + "<div class='cost'>Prompt input includes cache reads. Missing cache prices use the normal input rate.</div>",
         )
     else:
         cache_html = ""
@@ -2049,15 +2508,16 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
             for m in tok_known
         )
         tok_html = collapsible(
-            "Estimated token volume",
-            tok_rows + "<div class='cost'>Current quota-window requests × historical average tokens/request</div>",
+            "Recorded token volume" if data.get("meter_version") else "Estimated token volume",
+            tok_rows + ("<div class='cost'>Recorded requests only; input includes cache reads.</div>" if data.get('meter_version')
+                        else "<div class='cost'>Current quota-window requests × historical average tokens/request</div>"),
         )
     else:
         tok_html = ""
 
     # ── API equivalent cost ──
     api_known = [m for m in wm if m.get("api_cost_per_req") is not None and m.get("api_effective_per_1m") is not None]
-    if api_known:
+    if api_known or data.get("api_session_known_total") is not None:
         api_rows = "".join(
             f"<div class='limit-row'><span>{m['model']}</span>"
             f"<span class='num'>${m['api_cost_per_req']:.4f}/req · ${m['api_effective_per_1m']:.3f}/1M effective</span></div>"
@@ -2066,7 +2526,7 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
         )
         coverage = data.get("api_price_coverage_pct")
         unpriced = data.get("api_unpriced_models") or []
-        incomplete = (f"<div class='cost'>Unpriced: {', '.join(unpriced)}. The known subtotal is a lower bound; missing prices can only increase it.</div>" if unpriced else "")
+        incomplete = (f"<div class='cost'>Incomplete: {', '.join(unpriced)}. Only priced calls are included.</div>" if unpriced else "")
         cache_note = ("<div class='cost'>* no cache discount published; normal input rate used</div>"
                       if any(m.get("api_cache_price_published") is False for m in api_known) else "")
         # API cost totals
@@ -2076,7 +2536,7 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
         if session_total is not None or weekly_total is not None:
             parts = []
             if session_total is not None:
-                parts.append(f"Session: <b>${session_total:.4f}</b>")
+                parts.append(f"{_cost_label(data,'session')}: <b>${session_total:.4f}</b>")
                 for m in (data.get("session_models") or []):
                     sc = m.get("api_session_cost")
                     if sc is not None:
@@ -2087,7 +2547,7 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
                             line = line[:-7] + f" · with cache {rc:.0f}%: ${scc:.4f}</span>" if rc is not None else line[:-7] + f" · with cache: ${scc:.4f}</span>"
                         parts.append(line)
             if weekly_total is not None:
-                parts.append(f"Weekly:  <b>${weekly_total:.4f}</b>")
+                parts.append(f"{_cost_label(data,'weekly')}:  <b>${weekly_total:.4f}</b>")
                 for m in (data.get("weekly_models") or []):
                     wc = m.get("api_weekly_cost")
                     if wc is not None:
@@ -2116,7 +2576,7 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
         api_html = collapsible(
             "API equivalent cost",
             totals_html
-            + "<div class='cost'>Estimated API cost of tokens already consumed on Ollama Cloud this window.</div>",
+            + "<div class='cost'>API equivalent at reference rates, not a charge.</div>", open_=True,
         )
     else:
         api_html = ""
@@ -2143,8 +2603,8 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
             )
         source_note = (
             "Settings-page usage bars (cookie)"
-            if data.get("source") == "cookie" else
-            "API fallback — per-model Ollama prices unavailable"
+            if (data.get("source") == "cookie" or data.get("has_usage_bars")) else
+            "No matched usage bars — per-model Ollama prices unavailable"
         )
         rate_table = (
             f"<div class='cost'><b>{source_note}</b></div>"
@@ -2153,8 +2613,8 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
                 f"<tbody>{model_cards}</tbody></table>"
                 if model_cards else ""
             )
-            + "<div class='cost'>Ollama $/1M uses fixed 7-day plan price, observed quota fraction, normalized usage-bar share, and estimated model tokens. "
-            "API component prices are real published rates. * = cache discount not published; input rate shown.</div>"
+            + "<div class='cost'>Ollama $/1M uses fixed 7-day plan price, observed quota fraction, normalized usage-bar share, and model tokens. "
+            "API prices are references, not invoices. * = cache discount not published; input rate shown.</div>"
         )
         eff_html = collapsible(
             "Plan vs API",
@@ -2216,7 +2676,7 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
 
         # ── API usage percentage compact HTML ──
         pct_html = ""
-        if data.get("source") == "cookie":
+        if (data.get("source") == "cookie" or data.get("has_usage_bars")):
             pct_rows = ""
             for m in priced:
                 pct_val = m.get("plan_pct_of_api")
@@ -2246,12 +2706,12 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
                     f"<span class='num'>Ollama {ollama_p} · API ${m['api_effective_per_1m']:.4f}</span></div>"
                     f"<div class='cost'>/1M tokens estimated</div>"
                 )
-            price_note = "Effective $/1M — subscription allocation vs pay-per-token API" if data.get("source") == "cookie" else "API fallback — per-model Ollama price unavailable"
+            price_note = "Effective $/1M — subscription allocation vs pay-per-token API" if (data.get("source") == "cookie" or data.get("has_usage_bars")) else "No matched usage bars — per-model Ollama price unavailable"
             price_html = collapsible(
                 "Price comparison",
                 f"<div class='cost'>{price_note}</div>"
                 + price_rows
-                + "<div class='cost'>Ollama: subscription allocated by usage-bar share. API: pay-per-token estimate.</div>",
+                + "<div class='cost'>Ollama: allocation only when usage bars match. API: pay-per-token estimate.</div>",
             )
     else:
         eff_html = ""
@@ -2398,13 +2858,13 @@ def _generate_html(data: dict, history: list, sessions: list) -> str:
   <div class="cards">
     <div class="card">
       <h2>Session</h2>
-      <div class="big" style="color: {_pct_color(s)}">{s:.1f}%</div>
+      <div class="big" style="color: {_pct_color(s)}">{s:.2f}%</div>
       <div class="reset">resets in {s_reset}</div>
       <div class="bar"><div class="bar-fill" style="width:{s or 0}%;background:{_pct_color(s)}"></div></div>
     </div>
     <div class="card">
       <h2>Weekly</h2>
-      <div class="big" style="color: {_pct_color(w)}">{w:.1f}%</div>
+      <div class="big" style="color: {_pct_color(w)}">{w:.2f}%</div>
       <div class="reset">resets in {w_reset}</div>
       <div class="bar"><div class="bar-fill" style="width:{w or 0}%;background:{_pct_color(w)}"></div></div>
     </div>

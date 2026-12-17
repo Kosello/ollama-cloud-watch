@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and this pro
 
 ## [Unreleased]
 
+### Precision metering (development)
+- Prefer official balance and usage APIs; count requests inside each allowance window and separate web traffic and unassigned requests.
+- Show measured token coverage, cache-aware reference cost, relative shares and pricing scenarios. Preserve measured snapshot costs; do not infer missing activity from request volume.
+
 ### Added
 - **Dark / light theme** — theme toggle (🌓) in the dashboard header, persisted in `localStorage`, defaults to the system color scheme. All colors are CSS variables, so both themes cover every section.
 - **Update button moved to the header** — the self-update button now sits top-right next to the theme toggle (was in the footer), where update indicators belong.
